@@ -18,17 +18,20 @@ Source repository: <https://github.com/edu-rosado/neothesia-explanation-dots>
 - Visual green/red toggle switches for creation and visibility.
 - Stationary dot viewer with Edit, Delete, and Close controls.
 - Delete confirmation to reduce accidental data loss.
-- Multiline plain-text editor with Unicode-safe cursor movement.
+- Multiline plain-text editor with Unicode-safe cursor movement and a modern
+  host-rendered blinking caret.
 - Automatic per-song persistence through Neothesia's plugin-owned song storage.
 - Versioned JSON import/export.
 
-Opening or reading an explanation never pauses playback. While the editor is
+Menus, viewers, and editors use the host's high-priority waterfall UI plane,
+so they remain above note annotations such as finger numbers. Opening or
+reading an explanation never pauses playback. While the editor is
 focused, typing keys such as Space are used for text entry; after the editor is
 closed, normal playback shortcuts work as usual.
 
 ## Requirements
 
-This plugin requires the plugin-enabled Neothesia fork with plugin API v4 or
+This plugin requires the plugin-enabled Neothesia fork with plugin API v5 or
 compatible newer host support:
 
 - Repository: <https://github.com/edu-rosado/Neothesia>
@@ -80,7 +83,7 @@ Exported files use:
 {
   "format": "neothesia-explanation-dots",
   "version": 1,
-  "created_by": "neothesia-explanation-dots 0.1.0",
+  "created_by": "neothesia-explanation-dots 0.1.1",
   "song": {
     "sha256": "<lowercase hex sha256 of the MIDI bytes>",
     "name": "song.mid",

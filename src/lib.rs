@@ -9,9 +9,9 @@ use model::{
     MAX_TEXT_CHARS,
 };
 use neothesia_plugin_api::{
-    KeyboardInput, OverlayAlign, OverlayCommand, PlaybackFrame, PluginAction, PluginCallResponse,
-    PluginEvent, PluginExportResult, PluginHostInfo, PluginIcon, PluginImportResult,
-    PluginLogLevel, PluginMouseButton, PointerInput, PointerPhase, SongSummary,
+    KeyboardInput, OverlayAlign, OverlayCaret, OverlayCommand, PlaybackFrame, PluginAction,
+    PluginCallResponse, PluginEvent, PluginExportResult, PluginHostInfo, PluginIcon,
+    PluginImportResult, PluginLogLevel, PluginMouseButton, PointerInput, PointerPhase, SongSummary,
 };
 
 static STATE: Mutex<Option<RuntimeState>> = Mutex::new(None);
@@ -161,6 +161,9 @@ pub fn neothesia_plugin_event(input: String) -> FnResult<String> {
                     PluginAction::SetOverlay {
                         commands: Vec::new(),
                     },
+                    PluginAction::SetUiOverlay {
+                        commands: Vec::new(),
+                    },
                     PluginAction::SetTopBarExpanded { expanded: false },
                 ],
                 false,
@@ -224,9 +227,11 @@ fn playback_frame(frame: PlaybackFrame) -> Vec<PluginAction> {
     state.scale_factor = frame.scale_factor;
     state.last_time_ms = frame.time_ms;
 
-    vec![PluginAction::SetOverlay {
-        commands: build_overlay(state),
-    }]
+    let (content, ui) = build_overlays(state);
+    vec![
+        PluginAction::SetOverlay { commands: content },
+        PluginAction::SetUiOverlay { commands: ui },
+    ]
 }
 
 fn toggle_menu() -> Vec<PluginAction> {
@@ -888,13 +893,13 @@ fn hit_dot(state: &RuntimeState, x: f32, y: f32) -> Option<u64> {
     })
 }
 
-fn build_overlay(state: &RuntimeState) -> Vec<OverlayCommand> {
-    let mut commands = Vec::new();
+fn build_overlays(state: &RuntimeState) -> (Vec<OverlayCommand>, Vec<OverlayCommand>) {
+    let mut content = Vec::new();
 
     if state.dots.visible {
         let center_x = dot_center_x(state.viewport_width);
         for time_ns in state.dots.dots.keys() {
-            if commands.len() >= DOT_COMMAND_BUDGET {
+            if content.len() >= DOT_COMMAND_BUDGET {
                 break;
             }
             let center_y = dot_y(state, *time_ns);
@@ -907,9 +912,9 @@ fn build_overlay(state: &RuntimeState) -> Vec<OverlayCommand> {
                 w: DOT_DIAMETER,
                 h: DOT_DIAMETER,
             };
-            push_rect(&mut commands, rect, [55, 105, 220, 235], DOT_DIAMETER / 2.0);
+            push_rect(&mut content, rect, [55, 105, 220, 235], DOT_DIAMETER / 2.0);
             push_rect(
-                &mut commands,
+                &mut content,
                 RectF {
                     x: rect.x + 1.5,
                     y: rect.y + 1.5,
@@ -920,7 +925,7 @@ fn build_overlay(state: &RuntimeState) -> Vec<OverlayCommand> {
                 DOT_DIAMETER / 2.0,
             );
             push_text(
-                &mut commands,
+                &mut content,
                 rect,
                 "i",
                 10.0,
@@ -932,8 +937,9 @@ fn build_overlay(state: &RuntimeState) -> Vec<OverlayCommand> {
         }
     }
 
-    append_ui_overlay(state, &mut commands);
-    commands
+    let mut ui = Vec::new();
+    append_ui_overlay(state, &mut ui);
+    (content, ui)
 }
 
 fn append_ui_overlay(state: &RuntimeState, commands: &mut Vec<OverlayCommand>) {
@@ -1169,15 +1175,19 @@ fn append_editor_overlay(
         false,
     );
 
-    push_text(
+    push_text_with_caret(
         commands,
         inset_rect(layout.text_rect, 10.0),
-        &text_with_cursor(&editor.text, editor.cursor),
+        &editor.text,
         14.0,
         [238, 238, 244, 245],
         OverlayAlign::Start,
         OverlayAlign::Start,
         true,
+        Some(OverlayCaret {
+            byte_index: editor.cursor,
+            color: [125, 180, 255, 255],
+        }),
     );
 
     let status = editor.error.clone().unwrap_or_else(|| {
@@ -1294,6 +1304,31 @@ fn push_text(
     vertical_align: OverlayAlign,
     wrap: bool,
 ) {
+    push_text_with_caret(
+        commands,
+        rect,
+        text,
+        font_size,
+        color,
+        horizontal_align,
+        vertical_align,
+        wrap,
+        None,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_text_with_caret(
+    commands: &mut Vec<OverlayCommand>,
+    rect: RectF,
+    text: &str,
+    font_size: f32,
+    color: [u8; 4],
+    horizontal_align: OverlayAlign,
+    vertical_align: OverlayAlign,
+    wrap: bool,
+    caret: Option<OverlayCaret>,
+) {
     commands.push(OverlayCommand::Text {
         x: rect.x,
         y: rect.y,
@@ -1305,6 +1340,7 @@ fn push_text(
         horizontal_align,
         vertical_align,
         wrap,
+        caret,
     });
 }
 
@@ -1337,14 +1373,6 @@ fn format_timestamp(time_ns: u64) -> String {
     let seconds = (total_ms / 1000) % 60;
     let millis = total_ms % 1000;
     format!("{minutes}:{seconds:02}.{millis:03}")
-}
-
-fn text_with_cursor(text: &str, cursor: usize) -> String {
-    let mut rendered = String::with_capacity(text.len() + 3);
-    rendered.push_str(&text[..cursor]);
-    rendered.push('▏');
-    rendered.push_str(&text[cursor..]);
-    rendered
 }
 
 fn menu_rect(viewport_width: f32) -> RectF {
@@ -1520,9 +1548,40 @@ mod tests {
     }
 
     #[test]
-    fn cursor_glyph_is_rendered_but_not_in_source_text() {
-        assert_eq!(text_with_cursor("ab", 1), "a▏b");
-        assert_eq!(text_with_cursor("ab", 2), "ab▏");
+    fn editor_uses_host_caret_without_altering_source_text() {
+        let popup = PopupState {
+            time_ns: 0,
+            anchor_x: 100.0,
+            anchor_y: 100.0,
+            mode: PopupMode::Editor(EditorState {
+                draft: true,
+                text: "ab".into(),
+                cursor: 1,
+                error: None,
+            }),
+        };
+        let PopupMode::Editor(editor) = &popup.mode else {
+            unreachable!();
+        };
+        let layout = popup_layout(100.0, 100.0, 800.0, 600.0, true);
+        let mut commands = Vec::new();
+        append_editor_overlay(&popup, editor, &layout, &mut commands);
+
+        assert!(commands.iter().any(|command| matches!(
+            command,
+            OverlayCommand::Text {
+                text,
+                caret:
+                    Some(OverlayCaret {
+                        byte_index: 1, ..
+                    }),
+                ..
+            } if text == "ab"
+        )));
+        assert!(commands.iter().all(|command| !matches!(
+            command,
+            OverlayCommand::Text { text, .. } if text.contains('▏')
+        )));
     }
 
     #[test]
