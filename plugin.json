@@ -1,0 +1,22 @@
+{
+  "format": "neothesia-plugin",
+  "manifest_version": 1,
+  "id": "edu-rosado.explanation-dots",
+  "name": "Explanation Dots",
+  "version": "0.1.0",
+  "description": "Timestamp-based explanatory annotations with multiline editing and JSON import/export.",
+  "authors": ["edu-rosado"],
+  "api_version": 4,
+  "wasm": "neothesia_explanation_dots.wasm",
+  "permissions": [
+    "song.read",
+    "playback.read",
+    "waterfall.overlay",
+    "waterfall.input",
+    "keyboard.input",
+    "ui.top_bar",
+    "storage.song_data",
+    "file.import",
+    "file.export"
+  ]
+}
