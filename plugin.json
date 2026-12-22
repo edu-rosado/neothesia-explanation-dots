@@ -3,10 +3,10 @@
   "manifest_version": 1,
   "id": "edu-rosado.explanation-dots",
   "name": "Explanation Dots",
-  "version": "0.1.2",
-  "description": "Timestamp-based explanatory annotations with scrollable multiline editing and JSON import/export.",
+  "version": "0.1.3",
+  "description": "Timestamp-based explanatory annotations with scrollable multiline editing, selection, clipboard support, and JSON import/export.",
   "authors": ["edu-rosado"],
-  "api_version": 6,
+  "api_version": 7,
   "wasm": "neothesia_explanation_dots.wasm",
   "permissions": [
     "song.read",
@@ -17,6 +17,8 @@
     "ui.top_bar",
     "storage.song_data",
     "file.import",
-    "file.export"
+    "file.export",
+    "clipboard.read",
+    "clipboard.write"
   ]
 }

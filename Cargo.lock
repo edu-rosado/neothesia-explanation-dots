@@ -172,7 +172,7 @@ checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
 
 [[package]]
 name = "neothesia-explanation-dots"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "extism-pdk",
  "neothesia-plugin-api",
@@ -183,7 +183,7 @@ dependencies = [
 [[package]]
 name = "neothesia-plugin-api"
 version = "0.1.0"
-source = "git+https://github.com/edu-rosado/Neothesia.git?rev=4c76d4c6b2a350852e3fd45666dcb3b44ed260d7#4c76d4c6b2a350852e3fd45666dcb3b44ed260d7"
+source = "git+https://github.com/edu-rosado/Neothesia.git?rev=3dadf4c0ce227327571cc0695a925e349c64dc21#3dadf4c0ce227327571cc0695a925e349c64dc21"
 dependencies = [
  "serde",
 ]

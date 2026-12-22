@@ -9,10 +9,10 @@ use model::{
     MAX_TEXT_CHARS,
 };
 use neothesia_plugin_api::{
-    KeyboardInput, OverlayAlign, OverlayCaret, OverlayCommand, PlaybackFrame, PluginAction,
-    PluginCallResponse, PluginEvent, PluginExportResult, PluginHostInfo, PluginIcon,
-    PluginImportResult, PluginLogLevel, PluginMouseButton, PointerInput, PointerPhase, ScrollInput,
-    SongSummary,
+    KeyboardInput, OverlayAlign, OverlayCaret, OverlayCommand, OverlaySelection, PlaybackFrame,
+    PluginAction, PluginCallResponse, PluginClipboardResult, PluginEvent, PluginExportResult,
+    PluginHostInfo, PluginIcon, PluginImportResult, PluginLogLevel, PluginMouseButton,
+    PointerInput, PointerPhase, ScrollInput, SongSummary, TextPointerInput, TextPointerPhase,
 };
 
 static STATE: Mutex<Option<RuntimeState>> = Mutex::new(None);
@@ -107,17 +107,35 @@ struct PopupState {
 
 #[derive(Debug)]
 enum PopupMode {
-    Viewer { confirm_delete: bool, scroll_y: f32 },
+    Viewer(ViewerState),
     Editor(EditorState),
+}
+
+#[derive(Debug)]
+struct ViewerState {
+    confirm_delete: bool,
+    scroll_y: f32,
+    /// Selection focus byte index in the read-only explanation text.
+    cursor: usize,
+    selection_anchor: Option<usize>,
+    mouse_selecting: bool,
 }
 
 #[derive(Debug)]
 struct EditorState {
     draft: bool,
     text: String,
+    /// Selection focus and caret byte index. It must always be a UTF-8 boundary.
     cursor: usize,
+    /// Other end of the selection. When absent or equal to `cursor` there is no selection.
+    selection_anchor: Option<usize>,
+    mouse_selecting: bool,
+    paste_pending: bool,
     error: Option<String>,
     scroll_y: f32,
+    /// Whether the host should use exact shaped-text metrics to keep the caret visible.
+    /// Manual wheel/page scrolling clears this until the caret moves or text changes.
+    follow_caret: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -186,6 +204,10 @@ pub fn neothesia_plugin_event(input: String) -> FnResult<String> {
             (toggle_menu(), false)
         }
         PluginEvent::TopBarButtonClicked { .. } => (Vec::new(), false),
+        PluginEvent::TextPointerInput { input } => text_pointer_input(input),
+        PluginEvent::ClipboardTextFinished { result, .. } => {
+            (clipboard_text_finished(result), false)
+        }
         PluginEvent::TrackBadgeClicked { .. } => (Vec::new(), false),
     };
 
@@ -303,10 +325,13 @@ fn pointer_input(pointer: PointerInput) -> (Vec<PluginAction>, bool) {
                     time_ns,
                     anchor_x: pointer.x,
                     anchor_y: pointer.y,
-                    mode: PopupMode::Viewer {
+                    mode: PopupMode::Viewer(ViewerState {
                         confirm_delete: false,
                         scroll_y: 0.0,
-                    },
+                        cursor: 0,
+                        selection_anchor: None,
+                        mouse_selecting: false,
+                    }),
                 });
                 Vec::new()
             } else {
@@ -361,10 +386,10 @@ fn scroll_input(input: ScrollInput) -> (Vec<PluginAction>, bool) {
 
     let text_rect = popup_text_rect(&layout);
     let text = match &popup_ref.mode {
-        PopupMode::Viewer {
+        PopupMode::Viewer(ViewerState {
             confirm_delete: false,
             ..
-        } => state
+        }) => state
             .dots
             .dots
             .get(&popup_ref.time_ns)
@@ -381,10 +406,11 @@ fn scroll_input(input: ScrollInput) -> (Vec<PluginAction>, bool) {
         return (Vec::new(), true);
     };
     match &mut popup.mode {
-        PopupMode::Viewer {
+        PopupMode::Viewer(ViewerState {
             confirm_delete: false,
             scroll_y,
-        } => {
+            ..
+        }) => {
             *scroll_y = adjusted_scroll(*scroll_y, input.delta_y, &text, text_rect.w, text_rect.h);
         }
         PopupMode::Editor(editor) => {
@@ -395,6 +421,7 @@ fn scroll_input(input: ScrollInput) -> (Vec<PluginAction>, bool) {
                 text_rect.w,
                 text_rect.h,
             );
+            editor.follow_caret = false;
         }
         _ => {}
     }
@@ -432,6 +459,10 @@ fn keyboard_input(input: KeyboardInput) -> (Vec<PluginAction>, bool) {
         );
         if editor_active {
             return handle_editor_keyboard(state, &input);
+        }
+
+        if primary_modifier(&input) && matches!(input.key.as_str(), "a" | "c" | "x" | "v") {
+            return handle_viewer_shortcut_key(state, &input);
         }
 
         if matches!(
@@ -614,8 +645,12 @@ fn create_draft(state: &mut RuntimeState, pointer: &PointerInput) -> Vec<PluginA
             draft: true,
             text: String::new(),
             cursor: 0,
+            selection_anchor: None,
+            mouse_selecting: false,
+            paste_pending: false,
             error: None,
             scroll_y: 0.0,
+            follow_caret: true,
         }),
     });
     vec![PluginAction::ShowStatus {
@@ -654,10 +689,10 @@ fn handle_popup_pointer(state: &mut RuntimeState, x: f32, y: f32) -> Vec<PluginA
 
     let confirm_delete = matches!(
         state.popup.as_ref().map(|popup| &popup.mode),
-        Some(PopupMode::Viewer {
+        Some(PopupMode::Viewer(ViewerState {
             confirm_delete: true,
             ..
-        })
+        }))
     );
 
     if layout.primary_button.contains(x, y) {
@@ -665,7 +700,7 @@ fn handle_popup_pointer(state: &mut RuntimeState, x: f32, y: f32) -> Vec<PluginA
             return delete_dot(state);
         }
         if let Some(popup) = state.popup.as_mut() {
-            if let PopupMode::Viewer { confirm_delete, .. } = &mut popup.mode {
+            if let PopupMode::Viewer(ViewerState { confirm_delete, .. }) = &mut popup.mode {
                 *confirm_delete = true;
             }
         }
@@ -675,7 +710,7 @@ fn handle_popup_pointer(state: &mut RuntimeState, x: f32, y: f32) -> Vec<PluginA
     if layout.secondary_button.contains(x, y) {
         if confirm_delete {
             if let Some(popup) = state.popup.as_mut() {
-                if let PopupMode::Viewer { confirm_delete, .. } = &mut popup.mode {
+                if let PopupMode::Viewer(ViewerState { confirm_delete, .. }) = &mut popup.mode {
                     *confirm_delete = false;
                 }
             }
@@ -700,8 +735,12 @@ fn handle_popup_pointer(state: &mut RuntimeState, x: f32, y: f32) -> Vec<PluginA
             draft: false,
             text,
             cursor,
+            selection_anchor: None,
+            mouse_selecting: false,
+            paste_pending: false,
             error: None,
             scroll_y: 0.0,
+            follow_caret: true,
         });
     }
 
@@ -752,26 +791,82 @@ fn save_editor(state: &mut RuntimeState) -> Vec<PluginAction> {
     actions
 }
 
+fn primary_modifier(input: &KeyboardInput) -> bool {
+    input.ctrl || input.super_key
+}
+
+fn handle_viewer_shortcut_key(
+    state: &mut RuntimeState,
+    input: &KeyboardInput,
+) -> (Vec<PluginAction>, bool) {
+    if input.phase != PointerPhase::Pressed {
+        return (Vec::new(), true);
+    }
+
+    let Some(popup_ref) = state.popup.as_ref() else {
+        return (Vec::new(), true);
+    };
+    let text = state
+        .dots
+        .dots
+        .get(&popup_ref.time_ns)
+        .cloned()
+        .unwrap_or_default();
+    let Some(popup) = state.popup.as_mut() else {
+        return (Vec::new(), true);
+    };
+    let PopupMode::Viewer(viewer) = &mut popup.mode else {
+        return (Vec::new(), true);
+    };
+    if viewer.confirm_delete {
+        return (Vec::new(), true);
+    }
+
+    let mut actions = Vec::new();
+    match input.key.as_str() {
+        "a" => {
+            viewer.selection_anchor = Some(0);
+            viewer.cursor = text.len();
+        }
+        "c" => {
+            if let Some((start, end)) = viewer_selection_range(viewer) {
+                actions.push(PluginAction::SetClipboardText {
+                    text: text[start..end].to_string(),
+                });
+            }
+        }
+        // A viewer is read-only. Cut/paste shortcuts are consumed so they do not
+        // leak into Neothesia's PC-keyboard MIDI mapping, but they intentionally
+        // do not mutate the explanation.
+        "x" | "v" => {}
+        _ => {}
+    }
+    (actions, true)
+}
+
 fn handle_editor_keyboard(
     state: &mut RuntimeState,
     input: &KeyboardInput,
 ) -> (Vec<PluginAction>, bool) {
-    let relevant = matches!(
-        input.key.as_str(),
-        "escape"
-            | "enter"
-            | "space"
-            | "backspace"
-            | "delete"
-            | "arrow_left"
-            | "arrow_right"
-            | "arrow_up"
-            | "arrow_down"
-            | "page_up"
-            | "page_down"
-            | "home"
-            | "end"
-    ) || input.text.is_some();
+    let shortcut = primary_modifier(input) && matches!(input.key.as_str(), "a" | "c" | "x" | "v");
+    let relevant = shortcut
+        || matches!(
+            input.key.as_str(),
+            "escape"
+                | "enter"
+                | "space"
+                | "backspace"
+                | "delete"
+                | "arrow_left"
+                | "arrow_right"
+                | "arrow_up"
+                | "arrow_down"
+                | "page_up"
+                | "page_down"
+                | "home"
+                | "end"
+        )
+        || input.text.is_some();
     if !relevant {
         return (Vec::new(), false);
     }
@@ -803,15 +898,73 @@ fn handle_editor_keyboard(
         return (Vec::new(), true);
     };
 
-    let mut follow_caret = true;
+    let mut actions = Vec::new();
+    if primary_modifier(input) {
+        match input.key.as_str() {
+            "a" => {
+                editor.selection_anchor = Some(0);
+                editor.cursor = editor.text.len();
+                editor.follow_caret = true;
+            }
+            "c" => {
+                if let Some(text) = selected_editor_text(editor) {
+                    actions.push(PluginAction::SetClipboardText { text });
+                }
+            }
+            "x" => {
+                if let Some(text) = selected_editor_text(editor) {
+                    actions.push(PluginAction::SetClipboardText { text });
+                    delete_editor_selection(editor);
+                }
+            }
+            "v" if !editor.paste_pending => {
+                editor.paste_pending = true;
+                actions.push(PluginAction::RequestClipboardText {
+                    request_id: "editor-paste".into(),
+                });
+            }
+            _ => {}
+        }
+        if editor.follow_caret {
+            ensure_editor_caret_visible(editor, text_rect.w, text_rect.h);
+        }
+        return (actions, true);
+    }
+
     match input.key.as_str() {
         "enter" => insert_editor_text(editor, "\n"),
-        "backspace" => editor_backspace(editor),
-        "delete" => editor_delete(editor),
-        "arrow_left" => editor.cursor = previous_char_boundary(&editor.text, editor.cursor),
-        "arrow_right" => editor.cursor = next_char_boundary(&editor.text, editor.cursor),
-        "arrow_up" => move_editor_cursor_vertical(editor, text_rect.w, false),
-        "arrow_down" => move_editor_cursor_vertical(editor, text_rect.w, true),
+        "backspace" => {
+            if !delete_editor_selection(editor) {
+                editor_backspace(editor);
+            }
+        }
+        "delete" => {
+            if !delete_editor_selection(editor) {
+                editor_delete(editor);
+            }
+        }
+        "arrow_left" => {
+            let target = if !input.shift {
+                editor_selection_range(editor)
+                    .map(|(start, _)| start)
+                    .unwrap_or_else(|| previous_char_boundary(&editor.text, editor.cursor))
+            } else {
+                previous_char_boundary(&editor.text, editor.cursor)
+            };
+            set_editor_cursor(editor, target, input.shift);
+        }
+        "arrow_right" => {
+            let target = if !input.shift {
+                editor_selection_range(editor)
+                    .map(|(_, end)| end)
+                    .unwrap_or_else(|| next_char_boundary(&editor.text, editor.cursor))
+            } else {
+                next_char_boundary(&editor.text, editor.cursor)
+            };
+            set_editor_cursor(editor, target, input.shift);
+        }
+        "arrow_up" => move_editor_cursor_vertical(editor, text_rect.w, false, input.shift),
+        "arrow_down" => move_editor_cursor_vertical(editor, text_rect.w, true, input.shift),
         "page_up" => {
             editor.scroll_y = adjusted_scroll(
                 editor.scroll_y,
@@ -820,7 +973,7 @@ fn handle_editor_keyboard(
                 text_rect.w,
                 text_rect.h,
             );
-            follow_caret = false;
+            editor.follow_caret = false;
         }
         "page_down" => {
             editor.scroll_y = adjusted_scroll(
@@ -830,10 +983,10 @@ fn handle_editor_keyboard(
                 text_rect.w,
                 text_rect.h,
             );
-            follow_caret = false;
+            editor.follow_caret = false;
         }
-        "home" => editor.cursor = 0,
-        "end" => editor.cursor = editor.text.len(),
+        "home" => set_editor_cursor(editor, 0, input.shift),
+        "end" => set_editor_cursor(editor, editor.text.len(), input.shift),
         _ => {
             if !input.ctrl && !input.alt && !input.super_key {
                 if let Some(text) = &input.text {
@@ -844,7 +997,7 @@ fn handle_editor_keyboard(
             }
         }
     }
-    if follow_caret {
+    if editor.follow_caret {
         ensure_editor_caret_visible(editor, text_rect.w, text_rect.h);
     } else {
         editor.scroll_y = editor.scroll_y.clamp(
@@ -853,7 +1006,258 @@ fn handle_editor_keyboard(
         );
     }
 
+    (actions, true)
+}
+
+fn ordered_selection_range(anchor: Option<usize>, cursor: usize) -> Option<(usize, usize)> {
+    let anchor = anchor?;
+    if anchor == cursor {
+        None
+    } else if anchor < cursor {
+        Some((anchor, cursor))
+    } else {
+        Some((cursor, anchor))
+    }
+}
+
+fn editor_selection_range(editor: &EditorState) -> Option<(usize, usize)> {
+    ordered_selection_range(editor.selection_anchor, editor.cursor)
+}
+
+fn viewer_selection_range(viewer: &ViewerState) -> Option<(usize, usize)> {
+    ordered_selection_range(viewer.selection_anchor, viewer.cursor)
+}
+
+fn selected_editor_text(editor: &EditorState) -> Option<String> {
+    let (start, end) = editor_selection_range(editor)?;
+    Some(editor.text[start..end].to_string())
+}
+
+fn editor_overlay_selection(editor: &EditorState) -> Option<OverlaySelection> {
+    overlay_selection(editor_selection_range(editor))
+}
+
+fn viewer_overlay_selection(viewer: &ViewerState) -> Option<OverlaySelection> {
+    overlay_selection(viewer_selection_range(viewer))
+}
+
+fn overlay_selection(range: Option<(usize, usize)>) -> Option<OverlaySelection> {
+    let (start, end) = range?;
+    Some(OverlaySelection {
+        start,
+        end,
+        color: [72, 132, 232, 105],
+    })
+}
+
+fn delete_editor_selection(editor: &mut EditorState) -> bool {
+    let Some((start, end)) = editor_selection_range(editor) else {
+        return false;
+    };
+    editor.text.replace_range(start..end, "");
+    editor.cursor = start;
+    editor.selection_anchor = None;
+    editor.error = None;
+    editor.follow_caret = true;
+    true
+}
+
+fn set_editor_cursor(editor: &mut EditorState, cursor: usize, extend_selection: bool) {
+    if extend_selection {
+        if editor.selection_anchor.is_none() {
+            editor.selection_anchor = Some(editor.cursor);
+        }
+    } else {
+        editor.selection_anchor = None;
+    }
+    editor.cursor = cursor;
+    editor.follow_caret = true;
+}
+
+fn text_pointer_input(input: TextPointerInput) -> (Vec<PluginAction>, bool) {
+    let mut guard = STATE.lock().unwrap();
+    let Some(state) = guard.as_mut() else {
+        return (Vec::new(), false);
+    };
+    if state.song_key != input.song_key {
+        return (Vec::new(), false);
+    }
+
+    let Some(popup_ref) = state.popup.as_ref() else {
+        return (Vec::new(), true);
+    };
+    let editor_mode = matches!(popup_ref.mode, PopupMode::Editor(_));
+    let layout = popup_layout(
+        popup_ref.anchor_x,
+        popup_ref.anchor_y,
+        state.viewport_width,
+        state.keyboard_top,
+        editor_mode,
+    );
+    let text_rect = popup_text_rect(&layout);
+    let viewer_text = match &popup_ref.mode {
+        PopupMode::Viewer(ViewerState {
+            confirm_delete: false,
+            ..
+        }) => state
+            .dots
+            .dots
+            .get(&popup_ref.time_ns)
+            .cloned()
+            .unwrap_or_default(),
+        _ => String::new(),
+    };
+
+    let Some(popup) = state.popup.as_mut() else {
+        return (Vec::new(), true);
+    };
+    match &mut popup.mode {
+        PopupMode::Editor(editor) => {
+            let byte_index = input.byte_index.min(editor.text.len());
+            match input.phase {
+                TextPointerPhase::Pressed => {
+                    if input.shift {
+                        set_editor_cursor(editor, byte_index, true);
+                    } else {
+                        editor.cursor = byte_index;
+                        // Keep the press position as an anchor even though it initially equals
+                        // the cursor; subsequent drag events turn it into the selection.
+                        editor.selection_anchor = Some(byte_index);
+                        editor.follow_caret = true;
+                    }
+                    editor.mouse_selecting = true;
+                }
+                TextPointerPhase::Dragged => {
+                    if editor.mouse_selecting {
+                        if editor.selection_anchor.is_none() {
+                            editor.selection_anchor = Some(editor.cursor);
+                        }
+                        editor.cursor = byte_index;
+                        editor.follow_caret = true;
+                    }
+                }
+                TextPointerPhase::Released => {
+                    if editor.mouse_selecting {
+                        editor.cursor = byte_index;
+                        if editor.selection_anchor == Some(editor.cursor) {
+                            editor.selection_anchor = None;
+                        }
+                        editor.follow_caret = true;
+                    }
+                    editor.mouse_selecting = false;
+                }
+            }
+            ensure_editor_caret_visible(editor, text_rect.w, text_rect.h);
+        }
+        PopupMode::Viewer(viewer) => {
+            if viewer.confirm_delete {
+                return (Vec::new(), true);
+            }
+            let byte_index = input.byte_index.min(viewer_text.len());
+            match input.phase {
+                TextPointerPhase::Pressed => {
+                    if input.shift {
+                        if viewer.selection_anchor.is_none() {
+                            viewer.selection_anchor = Some(viewer.cursor);
+                        }
+                        viewer.cursor = byte_index;
+                    } else {
+                        viewer.cursor = byte_index;
+                        viewer.selection_anchor = Some(byte_index);
+                    }
+                    viewer.mouse_selecting = true;
+                }
+                TextPointerPhase::Dragged => {
+                    if viewer.mouse_selecting {
+                        if viewer.selection_anchor.is_none() {
+                            viewer.selection_anchor = Some(viewer.cursor);
+                        }
+                        viewer.cursor = byte_index;
+                        ensure_viewer_cursor_visible(
+                            viewer,
+                            &viewer_text,
+                            text_rect.w,
+                            text_rect.h,
+                        );
+                    }
+                }
+                TextPointerPhase::Released => {
+                    if viewer.mouse_selecting {
+                        viewer.cursor = byte_index;
+                        if viewer.selection_anchor == Some(viewer.cursor) {
+                            viewer.selection_anchor = None;
+                        }
+                    }
+                    viewer.mouse_selecting = false;
+                }
+            }
+        }
+    }
     (Vec::new(), true)
+}
+
+fn ensure_viewer_cursor_visible(
+    viewer: &mut ViewerState,
+    text: &str,
+    width: f32,
+    viewport_height: f32,
+) {
+    let lines = estimate_wrapped_lines(text, width, BODY_FONT_SIZE);
+    let content_height = lines.len() as f32 * BODY_FONT_SIZE + SCROLL_ESTIMATE_BOTTOM_PADDING;
+    let max_scroll = (content_height - viewport_height).max(0.0);
+    viewer.scroll_y = viewer.scroll_y.clamp(0.0, max_scroll);
+
+    let line_index = visual_line_for_byte(&lines, viewer.cursor).unwrap_or(0) as f32;
+    let cursor_top = line_index * BODY_FONT_SIZE;
+    let cursor_bottom = cursor_top + BODY_FONT_SIZE;
+    let margin = 2.0;
+    if cursor_top < viewer.scroll_y + margin {
+        viewer.scroll_y = cursor_top - margin;
+    } else if cursor_bottom > viewer.scroll_y + viewport_height - margin {
+        viewer.scroll_y = cursor_bottom - viewport_height + margin;
+    }
+    viewer.scroll_y = viewer.scroll_y.clamp(0.0, max_scroll);
+}
+
+fn clipboard_text_finished(result: PluginClipboardResult) -> Vec<PluginAction> {
+    let mut guard = STATE.lock().unwrap();
+    let Some(state) = guard.as_mut() else {
+        return Vec::new();
+    };
+
+    let Some(popup_ref) = state.popup.as_ref() else {
+        return Vec::new();
+    };
+    let layout = popup_layout(
+        popup_ref.anchor_x,
+        popup_ref.anchor_y,
+        state.viewport_width,
+        state.keyboard_top,
+        true,
+    );
+    let text_rect = popup_text_rect(&layout);
+
+    let Some(popup) = state.popup.as_mut() else {
+        return Vec::new();
+    };
+    let PopupMode::Editor(editor) = &mut popup.mode else {
+        return Vec::new();
+    };
+    if !editor.paste_pending {
+        return Vec::new();
+    }
+    editor.paste_pending = false;
+
+    match result {
+        PluginClipboardResult::Loaded { content } => {
+            insert_editor_text(editor, &content);
+            ensure_editor_caret_visible(editor, text_rect.w, text_rect.h);
+            Vec::new()
+        }
+        PluginClipboardResult::Failed { message } => vec![PluginAction::ShowStatus {
+            message: format!("Clipboard paste failed: {message}"),
+        }],
+    }
 }
 
 fn handle_viewer_scroll_key(state: &mut RuntimeState, key: &str) {
@@ -878,10 +1282,11 @@ fn handle_viewer_scroll_key(state: &mut RuntimeState, key: &str) {
     let Some(popup) = state.popup.as_mut() else {
         return;
     };
-    let PopupMode::Viewer {
+    let PopupMode::Viewer(ViewerState {
         confirm_delete: false,
         scroll_y,
-    } = &mut popup.mode
+        ..
+    }) = &mut popup.mode
     else {
         return;
     };
@@ -929,7 +1334,12 @@ fn handle_viewer_scroll_key(state: &mut RuntimeState, key: &str) {
     }
 }
 
-fn move_editor_cursor_vertical(editor: &mut EditorState, width: f32, down: bool) {
+fn move_editor_cursor_vertical(
+    editor: &mut EditorState,
+    width: f32,
+    down: bool,
+    extend_selection: bool,
+) {
     let lines = estimate_wrapped_lines(&editor.text, width, BODY_FONT_SIZE);
     let Some(current) = visual_line_for_byte(&lines, editor.cursor) else {
         return;
@@ -946,7 +1356,8 @@ fn move_editor_cursor_vertical(editor: &mut EditorState, width: f32, down: bool)
     let (current_start, _) = lines[current];
     let column = editor.text[current_start..editor.cursor].chars().count();
     let (target_start, target_end) = lines[target];
-    editor.cursor = byte_index_for_char_column(&editor.text, target_start, target_end, column);
+    let cursor = byte_index_for_char_column(&editor.text, target_start, target_end, column);
+    set_editor_cursor(editor, cursor, extend_selection);
 }
 
 fn byte_index_for_char_column(text: &str, start: usize, end: usize, column: usize) -> usize {
@@ -968,14 +1379,27 @@ fn insert_editor_text(editor: &mut EditorState, insertion: &str) {
     if insertion.is_empty() {
         return;
     }
-    let new_len = editor.text.chars().count() + insertion.chars().count();
+
+    let selection = editor_selection_range(editor);
+    let removed_chars = selection
+        .map(|(start, end)| editor.text[start..end].chars().count())
+        .unwrap_or(0);
+    let new_len = editor.text.chars().count() - removed_chars + insertion.chars().count();
     if new_len > MAX_TEXT_CHARS {
         editor.error = Some(format!("maximum length is {MAX_TEXT_CHARS} characters"));
         return;
     }
-    editor.text.insert_str(editor.cursor, &insertion);
-    editor.cursor += insertion.len();
+
+    if let Some((start, end)) = selection {
+        editor.text.replace_range(start..end, &insertion);
+        editor.cursor = start + insertion.len();
+    } else {
+        editor.text.insert_str(editor.cursor, &insertion);
+        editor.cursor += insertion.len();
+    }
+    editor.selection_anchor = None;
     editor.error = None;
+    editor.follow_caret = true;
 }
 
 fn previous_char_boundary(text: &str, cursor: usize) -> usize {
@@ -999,7 +1423,9 @@ fn editor_backspace(editor: &mut EditorState) {
     if start != editor.cursor {
         editor.text.replace_range(start..editor.cursor, "");
         editor.cursor = start;
+        editor.selection_anchor = None;
         editor.error = None;
+        editor.follow_caret = true;
     }
 }
 
@@ -1007,7 +1433,9 @@ fn editor_delete(editor: &mut EditorState) {
     let end = next_char_boundary(&editor.text, editor.cursor);
     if end != editor.cursor {
         editor.text.replace_range(editor.cursor..end, "");
+        editor.selection_anchor = None;
         editor.error = None;
+        editor.follow_caret = true;
     }
 }
 
@@ -1504,11 +1932,8 @@ fn append_popup_overlay(
     push_rect(commands, layout.text_rect, [31, 30, 38, 235], 6.0);
 
     match &popup.mode {
-        PopupMode::Viewer {
-            confirm_delete,
-            scroll_y,
-        } => {
-            append_viewer_overlay(state, popup, &layout, *confirm_delete, *scroll_y, commands);
+        PopupMode::Viewer(viewer) => {
+            append_viewer_overlay(state, popup, &layout, viewer, commands);
         }
         PopupMode::Editor(editor) => {
             append_editor_overlay(popup, editor, &layout, commands);
@@ -1520,10 +1945,11 @@ fn append_viewer_overlay(
     state: &RuntimeState,
     popup: &PopupState,
     layout: &PopupLayout,
-    confirm_delete: bool,
-    scroll_y: f32,
+    viewer: &ViewerState,
     commands: &mut Vec<OverlayCommand>,
 ) {
+    let confirm_delete = viewer.confirm_delete;
+    let scroll_y = viewer.scroll_y;
     push_text(
         commands,
         RectF {
@@ -1583,7 +2009,9 @@ fn append_viewer_overlay(
         OverlayAlign::Start,
         true,
         scroll_y,
+        viewer_overlay_selection(viewer),
         None,
+        Some("viewer-body"),
     );
     append_scrollbar(commands, layout.text_rect, text_rect, &text, scroll_y);
 
@@ -1639,10 +2067,13 @@ fn append_editor_overlay(
         OverlayAlign::Start,
         true,
         editor.scroll_y,
+        editor_overlay_selection(editor),
         Some(OverlayCaret {
             byte_index: editor.cursor,
             color: [125, 180, 255, 255],
+            follow: editor.follow_caret,
         }),
+        Some("editor-body"),
     );
     append_scrollbar(
         commands,
@@ -1830,6 +2261,8 @@ fn push_text(
         wrap,
         0.0,
         None,
+        None,
+        None,
     );
 }
 
@@ -1844,7 +2277,9 @@ fn push_scrolled_text(
     vertical_align: OverlayAlign,
     wrap: bool,
     scroll_y: f32,
+    selection: Option<OverlaySelection>,
     caret: Option<OverlayCaret>,
+    text_id: Option<&str>,
 ) {
     commands.push(OverlayCommand::Text {
         x: rect.x,
@@ -1858,7 +2293,9 @@ fn push_scrolled_text(
         vertical_align,
         wrap,
         scroll_y,
+        selection,
         caret,
+        text_id: text_id.map(str::to_string),
     });
 }
 
@@ -2037,6 +2474,20 @@ fn import_dialog_layout(
 mod tests {
     use super::*;
 
+    fn test_editor(text: &str, cursor: usize, scroll_y: f32) -> EditorState {
+        EditorState {
+            draft: true,
+            text: text.into(),
+            cursor,
+            selection_anchor: None,
+            mouse_selecting: false,
+            paste_pending: false,
+            error: None,
+            scroll_y,
+            follow_caret: true,
+        }
+    }
+
     #[test]
     fn export_file_name_is_a_safe_basename() {
         assert_eq!(export_file_name("song.mid"), "song.explanation-dots.json");
@@ -2046,13 +2497,7 @@ mod tests {
 
     #[test]
     fn editor_editing_is_unicode_safe() {
-        let mut editor = EditorState {
-            draft: true,
-            text: "aé🎵".into(),
-            cursor: 0,
-            error: None,
-            scroll_y: 0.0,
-        };
+        let mut editor = test_editor("aé🎵", 0, 0.0);
         editor.cursor = next_char_boundary(&editor.text, 0);
         assert_eq!(editor.cursor, 1);
         editor.cursor = next_char_boundary(&editor.text, editor.cursor);
@@ -2072,13 +2517,7 @@ mod tests {
             time_ns: 0,
             anchor_x: 100.0,
             anchor_y: 100.0,
-            mode: PopupMode::Editor(EditorState {
-                draft: true,
-                text: "ab".into(),
-                cursor: 1,
-                error: None,
-                scroll_y: 0.0,
-            }),
+            mode: PopupMode::Editor(test_editor("ab", 1, 0.0)),
         };
         let PopupMode::Editor(editor) = &popup.mode else {
             unreachable!();
@@ -2122,13 +2561,8 @@ mod tests {
     #[test]
     fn editor_caret_is_scrolled_into_view() {
         let text = "This is a long multiline explanation with enough words to wrap. ".repeat(20);
-        let mut editor = EditorState {
-            draft: false,
-            text: text.clone(),
-            cursor: text.len(),
-            error: None,
-            scroll_y: 0.0,
-        };
+        let mut editor = test_editor(&text, text.len(), 0.0);
+        editor.draft = false;
         ensure_editor_caret_visible(&mut editor, 200.0, 100.0);
         assert!(editor.scroll_y > 0.0);
 
@@ -2142,20 +2576,15 @@ mod tests {
 
     #[test]
     fn vertical_cursor_movement_is_unicode_safe() {
-        let mut editor = EditorState {
-            draft: false,
-            text: "ab cd\né🎵xy\nlast".into(),
-            cursor: 2,
-            error: None,
-            scroll_y: 0.0,
-        };
-        move_editor_cursor_vertical(&mut editor, 1000.0, true);
+        let mut editor = test_editor("ab cd\né🎵xy\nlast", 2, 0.0);
+        editor.draft = false;
+        move_editor_cursor_vertical(&mut editor, 1000.0, true, false);
         let line_start = "ab cd\n".len();
         assert_eq!(editor.text[line_start..editor.cursor].chars().count(), 2);
-        move_editor_cursor_vertical(&mut editor, 1000.0, true);
+        move_editor_cursor_vertical(&mut editor, 1000.0, true, false);
         let last_start = "ab cd\né🎵xy\n".len();
         assert_eq!(editor.text[last_start..editor.cursor].chars().count(), 2);
-        move_editor_cursor_vertical(&mut editor, 1000.0, false);
+        move_editor_cursor_vertical(&mut editor, 1000.0, false, false);
         assert!(editor.cursor <= editor.text.len());
     }
 
@@ -2166,13 +2595,7 @@ mod tests {
             time_ns: 0,
             anchor_x: 100.0,
             anchor_y: 100.0,
-            mode: PopupMode::Editor(EditorState {
-                draft: true,
-                text: long_text.clone(),
-                cursor: 0,
-                error: None,
-                scroll_y: 25.0,
-            }),
+            mode: PopupMode::Editor(test_editor(&long_text, 0, 25.0)),
         };
         let PopupMode::Editor(editor) = &popup.mode else {
             unreachable!();
@@ -2188,6 +2611,86 @@ mod tests {
                 scroll_y,
                 ..
             } if text == &long_text && (*scroll_y - 25.0).abs() < f32::EPSILON
+        )));
+    }
+
+    #[test]
+    fn selection_replacement_and_deletion_are_unicode_safe() {
+        let mut editor = test_editor("aé🎵 tail", 3, 0.0);
+        editor.selection_anchor = Some(1);
+        assert_eq!(editor_selection_range(&editor), Some((1, 3)));
+        assert_eq!(selected_editor_text(&editor).as_deref(), Some("é"));
+
+        insert_editor_text(&mut editor, "X");
+        assert_eq!(editor.text, "aX🎵 tail");
+        assert_eq!(editor.cursor, 2);
+        assert_eq!(editor_selection_range(&editor), None);
+
+        editor.selection_anchor = Some(2);
+        editor.cursor = 6;
+        assert!(delete_editor_selection(&mut editor));
+        assert_eq!(editor.text, "aX tail");
+        assert_eq!(editor.cursor, 2);
+    }
+
+    #[test]
+    fn shift_cursor_movement_extends_and_plain_movement_collapses_selection() {
+        let mut editor = test_editor("abcdef", 2, 0.0);
+        set_editor_cursor(&mut editor, 5, true);
+        assert_eq!(editor_selection_range(&editor), Some((2, 5)));
+        set_editor_cursor(&mut editor, 1, true);
+        assert_eq!(editor_selection_range(&editor), Some((1, 2)));
+
+        editor.selection_anchor = Some(2);
+        editor.cursor = 5;
+        let collapsed = editor_selection_range(&editor).map(|(start, _)| start);
+        assert_eq!(collapsed, Some(2));
+    }
+
+    #[test]
+    fn paste_replaces_selection_and_normalizes_control_characters() {
+        let mut editor = test_editor("hello world", "hello world".len(), 0.0);
+        editor.selection_anchor = Some(6);
+        insert_editor_text(&mut editor, "there\r\nfriend\u{7}");
+        assert_eq!(editor.text, "hello there\nfriend");
+        assert_eq!(editor.cursor, "hello there\nfriend".len());
+    }
+
+    #[test]
+    fn editor_overlay_carries_exact_selection_and_interaction_metadata() {
+        let mut editor = test_editor("abcdef", 5, 0.0);
+        editor.selection_anchor = Some(1);
+        let popup = PopupState {
+            time_ns: 0,
+            anchor_x: 100.0,
+            anchor_y: 100.0,
+            mode: PopupMode::Editor(editor),
+        };
+        let PopupMode::Editor(editor) = &popup.mode else {
+            unreachable!();
+        };
+        let layout = popup_layout(100.0, 100.0, 800.0, 600.0, true);
+        let mut commands = Vec::new();
+        append_editor_overlay(&popup, editor, &layout, &mut commands);
+
+        assert!(commands.iter().any(|command| matches!(
+            command,
+            OverlayCommand::Text {
+                selection:
+                    Some(OverlaySelection {
+                        start: 1,
+                        end: 5,
+                        ..
+                    }),
+                caret:
+                    Some(OverlayCaret {
+                        byte_index: 5,
+                        follow: true,
+                        ..
+                    }),
+                text_id: Some(text_id),
+                ..
+            } if text_id == "editor-body"
         )));
     }
 

@@ -20,8 +20,12 @@ Source repository: <https://github.com/edu-rosado/neothesia-explanation-dots>
 - Delete confirmation to reduce accidental data loss.
 - Scrollable multiline viewer and editor for long explanations, with mouse-wheel
   or touchpad scrolling, keyboard scrolling, a visual scrollbar, Unicode-safe
-  cursor movement, and a modern host-rendered blinking caret that is kept in
-  view while typing.
+  cursor movement, and a modern host-rendered blinking caret that is kept
+  immediately in view while typing.
+- Exact host-rendered text selection in the viewer and editor. Copy with
+  Ctrl+C, select all with Ctrl+A, and in the editor cut with Ctrl+X, paste with
+  Ctrl+V, replace selections by typing, or delete selections with Backspace/Delete.
+  Mouse press/drag uses the host's real shaped-text hit positions.
 - Automatic per-song persistence through Neothesia's plugin-owned song storage.
 - Versioned JSON import/export.
 
@@ -33,7 +37,7 @@ closed, normal playback shortcuts work as usual.
 
 ## Requirements
 
-This plugin requires the plugin-enabled Neothesia fork with plugin API v6 or
+This plugin requires the plugin-enabled Neothesia fork with plugin API v7 or
 compatible newer host support:
 
 - Repository: <https://github.com/edu-rosado/Neothesia>
@@ -58,8 +62,12 @@ save it.
 Click an existing dot to read it. Use the mouse wheel or touchpad over the text
 to scroll long explanations; Arrow/Page/Home/End keys also scroll the viewer.
 Use **Edit** to change the text or **Delete** to remove it after confirmation.
-In the editor, vertical caret movement and scrolling are supported, and typing
-automatically keeps the caret visible.
+Text can be selected by dragging over it or with Shift+Arrow/Home/End in the
+editor. Ctrl+A selects all and Ctrl+C copies in either the viewer or editor.
+In the editor, Ctrl+X cuts, Ctrl+V pastes through the host clipboard, typing
+replaces the selection, and Backspace/Delete removes it. Vertical caret movement
+and scrolling are supported, and typing keeps the caret visible as soon as it
+reaches either edge of the viewport.
 
 ## Building
 
@@ -88,7 +96,7 @@ Exported files use:
 {
   "format": "neothesia-explanation-dots",
   "version": 1,
-  "created_by": "neothesia-explanation-dots 0.1.2",
+  "created_by": "neothesia-explanation-dots 0.1.3",
   "song": {
     "sha256": "<lowercase hex sha256 of the MIDI bytes>",
     "name": "song.mid",
