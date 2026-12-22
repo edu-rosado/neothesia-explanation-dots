@@ -1,6 +1,6 @@
 [package]
 name = "neothesia-explanation-dots"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2021"
 license = "GPL-3.0-or-later"
 description = "Timestamp-based explanatory annotation plugin for Neothesia"
@@ -10,6 +10,6 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 extism-pdk = "=1.4.1"
-neothesia-plugin-api = { git = "https://github.com/edu-rosado/Neothesia.git", rev = "6f6493852b0f9f42cec8a0ba200169b2854512d4" }
+neothesia-plugin-api = { git = "https://github.com/edu-rosado/Neothesia.git", rev = "4c76d4c6b2a350852e3fd45666dcb3b44ed260d7" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

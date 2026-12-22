@@ -18,8 +18,10 @@ Source repository: <https://github.com/edu-rosado/neothesia-explanation-dots>
 - Visual green/red toggle switches for creation and visibility.
 - Stationary dot viewer with Edit, Delete, and Close controls.
 - Delete confirmation to reduce accidental data loss.
-- Multiline plain-text editor with Unicode-safe cursor movement and a modern
-  host-rendered blinking caret.
+- Scrollable multiline viewer and editor for long explanations, with mouse-wheel
+  or touchpad scrolling, keyboard scrolling, a visual scrollbar, Unicode-safe
+  cursor movement, and a modern host-rendered blinking caret that is kept in
+  view while typing.
 - Automatic per-song persistence through Neothesia's plugin-owned song storage.
 - Versioned JSON import/export.
 
@@ -31,7 +33,7 @@ closed, normal playback shortcuts work as usual.
 
 ## Requirements
 
-This plugin requires the plugin-enabled Neothesia fork with plugin API v5 or
+This plugin requires the plugin-enabled Neothesia fork with plugin API v6 or
 compatible newer host support:
 
 - Repository: <https://github.com/edu-rosado/Neothesia>
@@ -53,8 +55,11 @@ In the playing scene, click the speech/text-bubble icon in the top bar. Enable
 vertical position determines the musical timestamp. Write the explanation and
 save it.
 
-Click an existing dot to read it. Use **Edit** to change the text or **Delete**
-to remove it after confirmation.
+Click an existing dot to read it. Use the mouse wheel or touchpad over the text
+to scroll long explanations; Arrow/Page/Home/End keys also scroll the viewer.
+Use **Edit** to change the text or **Delete** to remove it after confirmation.
+In the editor, vertical caret movement and scrolling are supported, and typing
+automatically keeps the caret visible.
 
 ## Building
 
@@ -83,7 +88,7 @@ Exported files use:
 {
   "format": "neothesia-explanation-dots",
   "version": 1,
-  "created_by": "neothesia-explanation-dots 0.1.1",
+  "created_by": "neothesia-explanation-dots 0.1.2",
   "song": {
     "sha256": "<lowercase hex sha256 of the MIDI bytes>",
     "name": "song.mid",
@@ -114,7 +119,8 @@ note-bound.
 
 ```sh
 cargo test
-cargo check --target wasm32-unknown-unknown
+cargo clippy --all-targets -- -D warnings
+cargo clippy --target wasm32-unknown-unknown --all-targets -- -D warnings
 ./package.sh
 ```
 

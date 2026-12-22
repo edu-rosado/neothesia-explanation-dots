@@ -11,7 +11,8 @@ use model::{
 use neothesia_plugin_api::{
     KeyboardInput, OverlayAlign, OverlayCaret, OverlayCommand, PlaybackFrame, PluginAction,
     PluginCallResponse, PluginEvent, PluginExportResult, PluginHostInfo, PluginIcon,
-    PluginImportResult, PluginLogLevel, PluginMouseButton, PointerInput, PointerPhase, SongSummary,
+    PluginImportResult, PluginLogLevel, PluginMouseButton, PointerInput, PointerPhase, ScrollInput,
+    SongSummary,
 };
 
 static STATE: Mutex<Option<RuntimeState>> = Mutex::new(None);
@@ -24,6 +25,11 @@ const EDITOR_H: f32 = 350.0;
 const DOT_DIAMETER: f32 = 14.0;
 const DOT_HIT_RADIUS: f32 = 12.0;
 const DOT_COMMAND_BUDGET: usize = 420;
+const BODY_FONT_SIZE: f32 = 14.0;
+const TEXT_INSET: f32 = 10.0;
+const SCROLLBAR_RESERVE: f32 = 12.0;
+const SCROLLBAR_WIDTH: f32 = 4.0;
+const SCROLL_ESTIMATE_BOTTOM_PADDING: f32 = 14.0;
 
 #[derive(Debug)]
 struct RuntimeState {
@@ -101,7 +107,7 @@ struct PopupState {
 
 #[derive(Debug)]
 enum PopupMode {
-    Viewer { confirm_delete: bool },
+    Viewer { confirm_delete: bool, scroll_y: f32 },
     Editor(EditorState),
 }
 
@@ -111,6 +117,7 @@ struct EditorState {
     text: String,
     cursor: usize,
     error: Option<String>,
+    scroll_y: f32,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -171,6 +178,7 @@ pub fn neothesia_plugin_event(input: String) -> FnResult<String> {
         }
         PluginEvent::PlaybackFrame { frame } => (playback_frame(frame), false),
         PluginEvent::PointerInput { pointer } => pointer_input(pointer),
+        PluginEvent::ScrollInput { input } => scroll_input(input),
         PluginEvent::KeyboardInput { input } => keyboard_input(input),
         PluginEvent::FileImportFinished { result, .. } => (import_finished(result), false),
         PluginEvent::FileExportFinished { result, .. } => (export_finished(result), false),
@@ -297,6 +305,7 @@ fn pointer_input(pointer: PointerInput) -> (Vec<PluginAction>, bool) {
                     anchor_y: pointer.y,
                     mode: PopupMode::Viewer {
                         confirm_delete: false,
+                        scroll_y: 0.0,
                     },
                 });
                 Vec::new()
@@ -317,6 +326,80 @@ fn pointer_input(pointer: PointerInput) -> (Vec<PluginAction>, bool) {
     }
 
     (Vec::new(), false)
+}
+
+fn scroll_input(input: ScrollInput) -> (Vec<PluginAction>, bool) {
+    let mut guard = STATE.lock().unwrap();
+    let Some(state) = guard.as_mut() else {
+        return (Vec::new(), false);
+    };
+    if state.song_key != input.song_key {
+        return (Vec::new(), false);
+    }
+
+    // Modal dialogs own waterfall scrolling while open, even if the pointer is
+    // outside their text area. This matches their pointer-input behavior and
+    // prevents accidental interaction with UI visually underneath them.
+    if state.import_preview.is_some() || state.menu_open {
+        return (Vec::new(), true);
+    }
+
+    let Some(popup_ref) = state.popup.as_ref() else {
+        return (Vec::new(), false);
+    };
+    let editor = matches!(popup_ref.mode, PopupMode::Editor(_));
+    let layout = popup_layout(
+        popup_ref.anchor_x,
+        popup_ref.anchor_y,
+        state.viewport_width,
+        state.keyboard_top,
+        editor,
+    );
+    if !layout.text_rect.contains(input.x, input.y) {
+        return (Vec::new(), true);
+    }
+
+    let text_rect = popup_text_rect(&layout);
+    let text = match &popup_ref.mode {
+        PopupMode::Viewer {
+            confirm_delete: false,
+            ..
+        } => state
+            .dots
+            .dots
+            .get(&popup_ref.time_ns)
+            .cloned()
+            .unwrap_or_default(),
+        PopupMode::Editor(editor) => editor.text.clone(),
+        _ => String::new(),
+    };
+    if text.is_empty() {
+        return (Vec::new(), true);
+    }
+
+    let Some(popup) = state.popup.as_mut() else {
+        return (Vec::new(), true);
+    };
+    match &mut popup.mode {
+        PopupMode::Viewer {
+            confirm_delete: false,
+            scroll_y,
+        } => {
+            *scroll_y = adjusted_scroll(*scroll_y, input.delta_y, &text, text_rect.w, text_rect.h);
+        }
+        PopupMode::Editor(editor) => {
+            editor.scroll_y = adjusted_scroll(
+                editor.scroll_y,
+                input.delta_y,
+                &text,
+                text_rect.w,
+                text_rect.h,
+            );
+        }
+        _ => {}
+    }
+
+    (Vec::new(), true)
 }
 
 fn keyboard_input(input: KeyboardInput) -> (Vec<PluginAction>, bool) {
@@ -351,6 +434,15 @@ fn keyboard_input(input: KeyboardInput) -> (Vec<PluginAction>, bool) {
             return handle_editor_keyboard(state, &input);
         }
 
+        if matches!(
+            input.key.as_str(),
+            "arrow_up" | "arrow_down" | "page_up" | "page_down" | "home" | "end"
+        ) {
+            if input.phase == PointerPhase::Pressed {
+                handle_viewer_scroll_key(state, &input.key);
+            }
+            return (Vec::new(), true);
+        }
         if input.key == "escape" {
             if input.phase == PointerPhase::Released {
                 state.popup = None;
@@ -523,6 +615,7 @@ fn create_draft(state: &mut RuntimeState, pointer: &PointerInput) -> Vec<PluginA
             text: String::new(),
             cursor: 0,
             error: None,
+            scroll_y: 0.0,
         }),
     });
     vec![PluginAction::ShowStatus {
@@ -562,7 +655,8 @@ fn handle_popup_pointer(state: &mut RuntimeState, x: f32, y: f32) -> Vec<PluginA
     let confirm_delete = matches!(
         state.popup.as_ref().map(|popup| &popup.mode),
         Some(PopupMode::Viewer {
-            confirm_delete: true
+            confirm_delete: true,
+            ..
         })
     );
 
@@ -571,7 +665,7 @@ fn handle_popup_pointer(state: &mut RuntimeState, x: f32, y: f32) -> Vec<PluginA
             return delete_dot(state);
         }
         if let Some(popup) = state.popup.as_mut() {
-            if let PopupMode::Viewer { confirm_delete } = &mut popup.mode {
+            if let PopupMode::Viewer { confirm_delete, .. } = &mut popup.mode {
                 *confirm_delete = true;
             }
         }
@@ -581,7 +675,7 @@ fn handle_popup_pointer(state: &mut RuntimeState, x: f32, y: f32) -> Vec<PluginA
     if layout.secondary_button.contains(x, y) {
         if confirm_delete {
             if let Some(popup) = state.popup.as_mut() {
-                if let PopupMode::Viewer { confirm_delete } = &mut popup.mode {
+                if let PopupMode::Viewer { confirm_delete, .. } = &mut popup.mode {
                     *confirm_delete = false;
                 }
             }
@@ -607,6 +701,7 @@ fn handle_popup_pointer(state: &mut RuntimeState, x: f32, y: f32) -> Vec<PluginA
             text,
             cursor,
             error: None,
+            scroll_y: 0.0,
         });
     }
 
@@ -670,6 +765,10 @@ fn handle_editor_keyboard(
             | "delete"
             | "arrow_left"
             | "arrow_right"
+            | "arrow_up"
+            | "arrow_down"
+            | "page_up"
+            | "page_down"
             | "home"
             | "end"
     ) || input.text.is_some();
@@ -685,6 +784,18 @@ fn handle_editor_keyboard(
         return (Vec::new(), true);
     }
 
+    let Some(popup_ref) = state.popup.as_ref() else {
+        return (Vec::new(), true);
+    };
+    let layout = popup_layout(
+        popup_ref.anchor_x,
+        popup_ref.anchor_y,
+        state.viewport_width,
+        state.keyboard_top,
+        true,
+    );
+    let text_rect = popup_text_rect(&layout);
+
     let Some(popup) = state.popup.as_mut() else {
         return (Vec::new(), true);
     };
@@ -692,12 +803,35 @@ fn handle_editor_keyboard(
         return (Vec::new(), true);
     };
 
+    let mut follow_caret = true;
     match input.key.as_str() {
         "enter" => insert_editor_text(editor, "\n"),
         "backspace" => editor_backspace(editor),
         "delete" => editor_delete(editor),
         "arrow_left" => editor.cursor = previous_char_boundary(&editor.text, editor.cursor),
         "arrow_right" => editor.cursor = next_char_boundary(&editor.text, editor.cursor),
+        "arrow_up" => move_editor_cursor_vertical(editor, text_rect.w, false),
+        "arrow_down" => move_editor_cursor_vertical(editor, text_rect.w, true),
+        "page_up" => {
+            editor.scroll_y = adjusted_scroll(
+                editor.scroll_y,
+                text_rect.h * 0.9,
+                &editor.text,
+                text_rect.w,
+                text_rect.h,
+            );
+            follow_caret = false;
+        }
+        "page_down" => {
+            editor.scroll_y = adjusted_scroll(
+                editor.scroll_y,
+                -text_rect.h * 0.9,
+                &editor.text,
+                text_rect.w,
+                text_rect.h,
+            );
+            follow_caret = false;
+        }
         "home" => editor.cursor = 0,
         "end" => editor.cursor = editor.text.len(),
         _ => {
@@ -710,8 +844,120 @@ fn handle_editor_keyboard(
             }
         }
     }
+    if follow_caret {
+        ensure_editor_caret_visible(editor, text_rect.w, text_rect.h);
+    } else {
+        editor.scroll_y = editor.scroll_y.clamp(
+            0.0,
+            estimated_max_scroll(&editor.text, text_rect.w, text_rect.h),
+        );
+    }
 
     (Vec::new(), true)
+}
+
+fn handle_viewer_scroll_key(state: &mut RuntimeState, key: &str) {
+    let Some(popup_ref) = state.popup.as_ref() else {
+        return;
+    };
+    let layout = popup_layout(
+        popup_ref.anchor_x,
+        popup_ref.anchor_y,
+        state.viewport_width,
+        state.keyboard_top,
+        false,
+    );
+    let text_rect = popup_text_rect(&layout);
+    let text = state
+        .dots
+        .dots
+        .get(&popup_ref.time_ns)
+        .cloned()
+        .unwrap_or_default();
+
+    let Some(popup) = state.popup.as_mut() else {
+        return;
+    };
+    let PopupMode::Viewer {
+        confirm_delete: false,
+        scroll_y,
+    } = &mut popup.mode
+    else {
+        return;
+    };
+
+    match key {
+        "home" => *scroll_y = 0.0,
+        "end" => *scroll_y = estimated_max_scroll(&text, text_rect.w, text_rect.h),
+        "arrow_up" => {
+            *scroll_y = adjusted_scroll(
+                *scroll_y,
+                BODY_FONT_SIZE * 2.0,
+                &text,
+                text_rect.w,
+                text_rect.h,
+            );
+        }
+        "arrow_down" => {
+            *scroll_y = adjusted_scroll(
+                *scroll_y,
+                -BODY_FONT_SIZE * 2.0,
+                &text,
+                text_rect.w,
+                text_rect.h,
+            );
+        }
+        "page_up" => {
+            *scroll_y = adjusted_scroll(
+                *scroll_y,
+                text_rect.h * 0.9,
+                &text,
+                text_rect.w,
+                text_rect.h,
+            );
+        }
+        "page_down" => {
+            *scroll_y = adjusted_scroll(
+                *scroll_y,
+                -text_rect.h * 0.9,
+                &text,
+                text_rect.w,
+                text_rect.h,
+            );
+        }
+        _ => {}
+    }
+}
+
+fn move_editor_cursor_vertical(editor: &mut EditorState, width: f32, down: bool) {
+    let lines = estimate_wrapped_lines(&editor.text, width, BODY_FONT_SIZE);
+    let Some(current) = visual_line_for_byte(&lines, editor.cursor) else {
+        return;
+    };
+    let target = if down {
+        (current + 1).min(lines.len().saturating_sub(1))
+    } else {
+        current.saturating_sub(1)
+    };
+    if target == current {
+        return;
+    }
+
+    let (current_start, _) = lines[current];
+    let column = editor.text[current_start..editor.cursor].chars().count();
+    let (target_start, target_end) = lines[target];
+    editor.cursor = byte_index_for_char_column(&editor.text, target_start, target_end, column);
+}
+
+fn byte_index_for_char_column(text: &str, start: usize, end: usize, column: usize) -> usize {
+    let mut position = start;
+    for _ in 0..column {
+        if position >= end {
+            break;
+        }
+        position += text[position..end].chars().next().unwrap().len_utf8();
+    }
+    position
 }
 
 fn insert_editor_text(editor: &mut EditorState, insertion: &str) {
@@ -893,6 +1139,205 @@ fn hit_dot(state: &RuntimeState, x: f32, y: f32) -> Option<u64> {
     })
 }
 
+fn adjusted_scroll(
+    current: f32,
+    delta_y: f32,
+    text: &str,
+    width: f32,
+    viewport_height: f32,
+) -> f32 {
+    let max_scroll = estimated_max_scroll(text, width, viewport_height);
+    // winit's positive delta means scroll up. In content-offset terms that moves
+    // the viewport toward the start, so the sign is intentionally inverted here.
+    (current - delta_y).clamp(0.0, max_scroll)
+}
+
+fn estimated_max_scroll(text: &str, width: f32, viewport_height: f32) -> f32 {
+    let line_count = estimate_wrapped_lines(text, width, BODY_FONT_SIZE).len() as f32;
+    let content_height = line_count * BODY_FONT_SIZE + SCROLL_ESTIMATE_BOTTOM_PADDING;
+    (content_height - viewport_height).max(0.0)
+}
+
+fn ensure_editor_caret_visible(editor: &mut EditorState, width: f32, viewport_height: f32) {
+    let lines = estimate_wrapped_lines(&editor.text, width, BODY_FONT_SIZE);
+    let content_height = lines.len() as f32 * BODY_FONT_SIZE + SCROLL_ESTIMATE_BOTTOM_PADDING;
+    let max_scroll = (content_height - viewport_height).max(0.0);
+    editor.scroll_y = editor.scroll_y.clamp(0.0, max_scroll);
+
+    let line_index = visual_line_for_byte(&lines, editor.cursor).unwrap_or(0) as f32;
+    let caret_top = line_index * BODY_FONT_SIZE;
+    let caret_bottom = caret_top + BODY_FONT_SIZE;
+    let margin = 2.0;
+
+    if caret_top < editor.scroll_y + margin {
+        editor.scroll_y = caret_top - margin;
+    } else if caret_bottom > editor.scroll_y + viewport_height - margin {
+        editor.scroll_y = caret_bottom - viewport_height + margin;
+    }
+    editor.scroll_y = editor.scroll_y.clamp(0.0, max_scroll);
+}
+
+fn visual_line_for_byte(lines: &[(usize, usize)], byte_index: usize) -> Option<usize> {
+    let mut empty_line_at_cursor = None;
+    for (index, (start, end)) in lines.iter().enumerate() {
+        if byte_index >= *start && byte_index < *end {
+            return Some(index);
+        }
+        if start == end && byte_index == *start {
+            empty_line_at_cursor = Some(index);
+        }
+    }
+
+    if let Some(index) = empty_line_at_cursor {
+        return Some(index);
+    }
+    lines
+        .iter()
+        .rposition(|(_, end)| byte_index == *end)
+        .or_else(|| {
+            lines.last().and_then(|(start, end)| {
+                (byte_index >= *start && byte_index <= *end).then_some(lines.len() - 1)
+            })
+        })
+}
+
+/// Approximate cosmic-text word wrapping sufficiently closely for scroll
+/// bounds, scrollbar size, and caret visibility. The host remains the visual
+/// authority; this deliberately includes a small bottom padding so minor font
+/// metric differences cannot make the end of a long explanation unreachable.
+fn estimate_wrapped_lines(text: &str, width: f32, font_size: f32) -> Vec<(usize, usize)> {
+    let available_width = width.max(1.0);
+    if text.is_empty() {
+        return vec![(0, 0)];
+    }
+
+    let mut lines = Vec::new();
+    let mut base = 0;
+    for part in text.split_inclusive('\n') {
+        let content_len = part.len() - usize::from(part.ends_with('\n'));
+        wrap_paragraph_estimate(
+            text,
+            base,
+            base + content_len,
+            available_width,
+            font_size,
+            &mut lines,
+        );
+        base += part.len();
+    }
+    if text.ends_with('\n') {
+        lines.push((text.len(), text.len()));
+    }
+    lines
+}
+
+fn wrap_paragraph_estimate(
+    text: &str,
+    start: usize,
+    end: usize,
+    available_width: f32,
+    font_size: f32,
+    lines: &mut Vec<(usize, usize)>,
+) {
+    if start == end {
+        lines.push((start, end));
+        return;
+    }
+
+    let mut line_start = start;
+    let mut line_width = 0.0;
+    for (token_start, token_end, whitespace) in paragraph_tokens(text, start, end) {
+        let token_width = estimated_text_width(&text[token_start..token_end], font_size);
+
+        if whitespace {
+            // Whitespace at a wrap point is mostly invisible. Keeping it in the
+            // current line is closer to cosmic-text than allowing it to create
+            // additional visual lines by itself.
+            line_width += token_width;
+            continue;
+        }
+
+        if token_width > available_width {
+            if line_width > 0.0 {
+                lines.push((line_start, token_start));
+            }
+
+            let mut chunk_start = token_start;
+            let mut chunk_width = 0.0;
+            for (relative, ch) in text[token_start..token_end].char_indices() {
+                let byte_index = token_start + relative;
+                let char_width = estimated_char_width(ch, font_size);
+                if chunk_width > 0.0 && chunk_width + char_width > available_width {
+                    lines.push((chunk_start, byte_index));
+                    chunk_start = byte_index;
+                    chunk_width = char_width;
+                } else {
+                    chunk_width += char_width;
+                }
+            }
+            line_start = chunk_start;
+            line_width = chunk_width;
+            continue;
+        }
+
+        if line_width > 0.0 && line_width + token_width > available_width {
+            lines.push((line_start, token_start));
+            line_start = token_start;
+            line_width = token_width;
+        } else {
+            line_width += token_width;
+        }
+    }
+    lines.push((line_start, end));
+}
+
+fn paragraph_tokens(text: &str, start: usize, end: usize) -> Vec<(usize, usize, bool)> {
+    let mut tokens = Vec::new();
+    let mut position = start;
+    while position < end {
+        let token_start = position;
+        let first = text[position..end].chars().next().unwrap();
+        let whitespace = first.is_whitespace();
+        position += first.len_utf8();
+        while position < end {
+            let ch = text[position..end].chars().next().unwrap();
+            if ch.is_whitespace() != whitespace {
+                break;
+            }
+            position += ch.len_utf8();
+        }
+        tokens.push((token_start, position, whitespace));
+    }
+    tokens
+}
+
+fn estimated_text_width(text: &str, font_size: f32) -> f32 {
+    text.chars()
+        .map(|ch| estimated_char_width(ch, font_size))
+        .sum()
+}
+
+fn estimated_char_width(ch: char, font_size: f32) -> f32 {
+    let units = match ch {
+        ' ' => 0.25,
+        '\t' => 1.0,
+        'i' | 'l' | 'j' | 'I' | '!' | '\'' | '`' | '|' | '.' | ',' | ':' | ';' => 0.29,
+        'f' | 'r' | 't' | '-' | '[' | ']' | '(' | ')' | '{' | '}' => 0.39,
+        'm' | 'w' => 0.82,
+        'M' | 'W' => 0.95,
+        'A'..='Z' => 0.68,
+        '0'..='9' => 0.52,
+        'a'..='z' => 0.52,
+        '_' | '=' | '+' | '<' | '>' | '#' | '%' | '&' | '@' => 0.62,
+        ch if ch.is_ascii_punctuation() => 0.42,
+        ch if ch.is_alphabetic() && ch.len_utf8() == 2 => 0.55,
+        ch if ch.is_alphabetic() => 0.9,
+        ch if ch.is_numeric() => 0.6,
+        _ => 1.0,
+    };
+    units * font_size
+}
+
 fn build_overlays(state: &RuntimeState) -> (Vec<OverlayCommand>, Vec<OverlayCommand>) {
     let mut content = Vec::new();
 
@@ -1059,8 +1504,11 @@ fn append_popup_overlay(
     push_rect(commands, layout.text_rect, [31, 30, 38, 235], 6.0);
 
     match &popup.mode {
-        PopupMode::Viewer { confirm_delete } => {
-            append_viewer_overlay(state, popup, &layout, *confirm_delete, commands);
+        PopupMode::Viewer {
+            confirm_delete,
+            scroll_y,
+        } => {
+            append_viewer_overlay(state, popup, &layout, *confirm_delete, *scroll_y, commands);
         }
         PopupMode::Editor(editor) => {
             append_editor_overlay(popup, editor, &layout, commands);
@@ -1073,6 +1521,7 @@ fn append_viewer_overlay(
     popup: &PopupState,
     layout: &PopupLayout,
     confirm_delete: bool,
+    scroll_y: f32,
     commands: &mut Vec<OverlayCommand>,
 ) {
     push_text(
@@ -1123,16 +1572,20 @@ fn append_viewer_overlay(
         .get(&popup.time_ns)
         .cloned()
         .unwrap_or_else(|| "This explanation dot no longer exists.".into());
-    push_text(
+    let text_rect = popup_text_rect(layout);
+    push_scrolled_text(
         commands,
-        inset_rect(layout.text_rect, 10.0),
+        text_rect,
         &text,
-        14.0,
+        BODY_FONT_SIZE,
         [238, 238, 244, 245],
         OverlayAlign::Start,
         OverlayAlign::Start,
         true,
+        scroll_y,
+        None,
     );
+    append_scrollbar(commands, layout.text_rect, text_rect, &text, scroll_y);
 
     push_button(commands, layout.edit_button, "Edit", [55, 105, 190, 240]);
     push_button(
@@ -1175,19 +1628,28 @@ fn append_editor_overlay(
         false,
     );
 
-    push_text_with_caret(
+    let text_rect = popup_text_rect(layout);
+    push_scrolled_text(
         commands,
-        inset_rect(layout.text_rect, 10.0),
+        text_rect,
         &editor.text,
-        14.0,
+        BODY_FONT_SIZE,
         [238, 238, 244, 245],
         OverlayAlign::Start,
         OverlayAlign::Start,
         true,
+        editor.scroll_y,
         Some(OverlayCaret {
             byte_index: editor.cursor,
             color: [125, 180, 255, 255],
         }),
+    );
+    append_scrollbar(
+        commands,
+        layout.text_rect,
+        text_rect,
+        &editor.text,
+        editor.scroll_y,
     );
 
     let status = editor.error.clone().unwrap_or_else(|| {
@@ -1282,6 +1744,59 @@ fn append_import_overlay(
     push_button(commands, layout.import_button, "Import", [165, 62, 62, 245]);
 }
 
+fn popup_text_rect(layout: &PopupLayout) -> RectF {
+    let mut rect = inset_rect(layout.text_rect, TEXT_INSET);
+    // Keep a consistent gutter for the scrollbar. Reserving it even for short
+    // text avoids a circular dependency where wrapping changes when scrolling
+    // becomes necessary.
+    rect.w = (rect.w - SCROLLBAR_RESERVE).max(1.0);
+    rect
+}
+
+fn append_scrollbar(
+    commands: &mut Vec<OverlayCommand>,
+    outer_rect: RectF,
+    text_rect: RectF,
+    text: &str,
+    scroll_y: f32,
+) {
+    let line_count = estimate_wrapped_lines(text, text_rect.w, BODY_FONT_SIZE).len() as f32;
+    let content_height = line_count * BODY_FONT_SIZE + SCROLL_ESTIMATE_BOTTOM_PADDING;
+    let viewport_height = text_rect.h;
+    let max_scroll = (content_height - viewport_height).max(0.0);
+    if max_scroll <= 0.5 {
+        return;
+    }
+
+    let track = RectF {
+        x: outer_rect.x + outer_rect.w - 8.0,
+        y: outer_rect.y + 8.0,
+        w: SCROLLBAR_WIDTH,
+        h: (outer_rect.h - 16.0).max(1.0),
+    };
+    push_rect(commands, track, [15, 15, 20, 150], 2.0);
+
+    let visible_ratio = (viewport_height / content_height.max(1.0)).clamp(0.0, 1.0);
+    let thumb_height = (track.h * visible_ratio).clamp(14.0, track.h);
+    let travel = (track.h - thumb_height).max(0.0);
+    let progress = if max_scroll > 0.0 {
+        (scroll_y / max_scroll).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    push_rect(
+        commands,
+        RectF {
+            x: track.x,
+            y: track.y + travel * progress,
+            w: track.w,
+            h: thumb_height,
+        },
+        [125, 150, 205, 220],
+        2.0,
+    );
+}
+
 fn push_rect(commands: &mut Vec<OverlayCommand>, rect: RectF, color: [u8; 4], radius: f32) {
     commands.push(OverlayCommand::Rect {
         x: rect.x,
@@ -1304,7 +1819,7 @@ fn push_text(
     vertical_align: OverlayAlign,
     wrap: bool,
 ) {
-    push_text_with_caret(
+    push_scrolled_text(
         commands,
         rect,
         text,
@@ -1313,12 +1828,13 @@ fn push_text(
         horizontal_align,
         vertical_align,
         wrap,
+        0.0,
         None,
     );
 }
 
 #[allow(clippy::too_many_arguments)]
-fn push_text_with_caret(
+fn push_scrolled_text(
     commands: &mut Vec<OverlayCommand>,
     rect: RectF,
     text: &str,
@@ -1327,6 +1843,7 @@ fn push_text_with_caret(
     horizontal_align: OverlayAlign,
     vertical_align: OverlayAlign,
     wrap: bool,
+    scroll_y: f32,
     caret: Option<OverlayCaret>,
 ) {
     commands.push(OverlayCommand::Text {
@@ -1340,6 +1857,7 @@ fn push_text_with_caret(
         horizontal_align,
         vertical_align,
         wrap,
+        scroll_y,
         caret,
     });
 }
@@ -1533,6 +2051,7 @@ mod tests {
             text: "aé🎵".into(),
             cursor: 0,
             error: None,
+            scroll_y: 0.0,
         };
         editor.cursor = next_char_boundary(&editor.text, 0);
         assert_eq!(editor.cursor, 1);
@@ -1558,6 +2077,7 @@ mod tests {
                 text: "ab".into(),
                 cursor: 1,
                 error: None,
+                scroll_y: 0.0,
             }),
         };
         let PopupMode::Editor(editor) = &popup.mode else {
@@ -1581,6 +2101,93 @@ mod tests {
         assert!(commands.iter().all(|command| !matches!(
             command,
             OverlayCommand::Text { text, .. } if text.contains('▏')
+        )));
+    }
+
+    #[test]
+    fn long_text_scrolling_is_clamped_but_reaches_the_end() {
+        let text = "the quick brown fox jumps over the lazy dog ".repeat(30);
+        let max_scroll = estimated_max_scroll(&text, 200.0, 100.0);
+        assert!(max_scroll > 100.0);
+
+        assert_eq!(adjusted_scroll(0.0, 30.0, &text, 200.0, 100.0), 0.0);
+        assert_eq!(
+            adjusted_scroll(max_scroll, -5000.0, &text, 200.0, 100.0),
+            max_scroll
+        );
+        let midway = adjusted_scroll(0.0, -60.0, &text, 200.0, 100.0);
+        assert!(midway > 0.0);
+    }
+
+    #[test]
+    fn editor_caret_is_scrolled_into_view() {
+        let text = "This is a long multiline explanation with enough words to wrap. ".repeat(20);
+        let mut editor = EditorState {
+            draft: false,
+            text: text.clone(),
+            cursor: text.len(),
+            error: None,
+            scroll_y: 0.0,
+        };
+        ensure_editor_caret_visible(&mut editor, 200.0, 100.0);
+        assert!(editor.scroll_y > 0.0);
+
+        let lines = estimate_wrapped_lines(&editor.text, 200.0, BODY_FONT_SIZE);
+        let line = visual_line_for_byte(&lines, editor.cursor).unwrap() as f32;
+        let caret_top = line * BODY_FONT_SIZE;
+        let caret_bottom = caret_top + BODY_FONT_SIZE;
+        assert!(caret_top >= editor.scroll_y - 0.1);
+        assert!(caret_bottom <= editor.scroll_y + 100.0 + 0.1);
+    }
+
+    #[test]
+    fn vertical_cursor_movement_is_unicode_safe() {
+        let mut editor = EditorState {
+            draft: false,
+            text: "ab cd\né🎵xy\nlast".into(),
+            cursor: 2,
+            error: None,
+            scroll_y: 0.0,
+        };
+        move_editor_cursor_vertical(&mut editor, 1000.0, true);
+        let line_start = "ab cd\n".len();
+        assert_eq!(editor.text[line_start..editor.cursor].chars().count(), 2);
+        move_editor_cursor_vertical(&mut editor, 1000.0, true);
+        let last_start = "ab cd\né🎵xy\n".len();
+        assert_eq!(editor.text[last_start..editor.cursor].chars().count(), 2);
+        move_editor_cursor_vertical(&mut editor, 1000.0, false);
+        assert!(editor.cursor <= editor.text.len());
+    }
+
+    #[test]
+    fn editor_overlay_carries_scroll_offset_to_host() {
+        let long_text = "scrollable explanation text ".repeat(30);
+        let popup = PopupState {
+            time_ns: 0,
+            anchor_x: 100.0,
+            anchor_y: 100.0,
+            mode: PopupMode::Editor(EditorState {
+                draft: true,
+                text: long_text.clone(),
+                cursor: 0,
+                error: None,
+                scroll_y: 25.0,
+            }),
+        };
+        let PopupMode::Editor(editor) = &popup.mode else {
+            unreachable!();
+        };
+        let layout = popup_layout(100.0, 100.0, 800.0, 600.0, true);
+        let mut commands = Vec::new();
+        append_editor_overlay(&popup, editor, &layout, &mut commands);
+
+        assert!(commands.iter().any(|command| matches!(
+            command,
+            OverlayCommand::Text {
+                text,
+                scroll_y,
+                ..
+            } if text == &long_text && (*scroll_y - 25.0).abs() < f32::EPSILON
         )));
     }
 
